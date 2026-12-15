@@ -1,4 +1,4 @@
-name: Scan divergences RSI TSX
+name: Scan divergences RSI TSX 
 
 on:
   schedule:
