@@ -4,8 +4,7 @@ Scanner de divergences RSI - S&P 500 + Nasdaq - timeframes DAILY et WEEKLY uniqu
 Ne garde QUE les divergences où le RSI est en surachat (>=70) ou en survente (<=30),
 et élimine celles dont le RSI a déjà recroisé la barre des 50 depuis le 2e pivot.
 Section « en formation » : la dernière bougie serait le 2e pivot (non encore confirmé).
-Règles : 5 à 16 bougies entre les deux pivots ; le « bruit » (extrême du RSI entre les
-deux pivots) ne doit pas dépasser 40 (haussière) ni descendre sous 60 (baissière).
+Règles : 5 à 16 bougies entre les deux pivots ; le « bruit » ne doit pas dépasser 40 (haussière) ni descendre sous 60 (baissière).
 
 Lancement :  python3 scanner_divergences_rsi.py
 -> génère divergences_rsi.html (un graphique prix + RSI par divergence) et l'ouvre.
