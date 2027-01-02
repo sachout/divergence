@@ -3,8 +3,10 @@
 Scanner de divergences RSI - S&P 500 + Nasdaq - timeframes DAILY et WEEKLY uniquement.
 Ne garde QUE les divergences où le RSI est en surachat (>=70) ou en survente (<=30),
 et élimine celles dont le RSI a déjà recroisé la barre des 50 depuis le 2e pivot.
+Onglet « Divergences CVD » : divergences entre le prix et le CVD estimé (Cumulative Volume Delta), sans condition sur le RSI.
 Section « en formation » : la dernière bougie serait le 2e pivot (non encore confirmé).
-Règles : 5 à 16 bougies entre les deux pivots ; le « bruit » ne doit pas dépasser 40 (haussière) ni descendre sous 60 (baissière).
+Règles : 5 à 16 bougies entre les deux pivots ; le « bruit » (extrême du RSI entre les
+deux pivots) ne doit pas dépasser 40 (haussière) ni descendre sous 60 (baissière).
 
 Lancement :  python3 scanner_divergences_rsi.py
 -> génère divergences_rsi.html (un graphique prix + RSI par divergence) et l'ouvre.
@@ -213,6 +215,46 @@ def detect(df, order=4, min_gap=5, max_gap=16, ob=70, os_=30, max_age=10):
     return out
 
 
+def est_delta(df):
+    """Delta estimé par bougie : volume x (clôture - ouverture) / (haut - bas). Cumulé = CVD estimé."""
+    rng = (df["High"] - df["Low"]).replace(0, np.nan)
+    return (df["Volume"].fillna(0.0) * (df["Close"] - df["Open"]) / rng).fillna(0.0)
+
+
+def detect_cvd(df, order=4, min_gap=5, max_gap=16, max_age=10):
+    """Divergences prix / CVD estimé, sur les deux derniers pivots (ou la dernière bougie : « en formation »).
+    Baissière : prix plus haut, CVD plus bas.  Haussière : prix plus bas, CVD plus haut.
+    Chaque ligne : (type, date1, date2, prix1, prix2, cvd1, cvd2, age, en_formation)."""
+    d = df.dropna(subset=["Open", "High", "Low", "Close"])
+    if len(d) < 60 or "Volume" not in d:
+        return []
+    close = d["Close"]
+    cv = est_delta(d).cumsum().values
+    px, n = close.values, len(close)
+    highs = argrelextrema(px, np.greater, order=order)[0]
+    lows = argrelextrema(px, np.less, order=order)[0]
+    last = n - 1
+    left = px[max(0, last - order):last]
+    out = []
+    for kind, piv in (("BAISSIERE", highs), ("HAUSSIERE", lows)):
+        bear = kind == "BAISSIERE"
+        pairs = []
+        if len(piv) >= 2:
+            pairs.append((int(piv[-2]), int(piv[-1]), False))
+        new_ext = len(left) > 0 and (bool(px[last] > left.max()) if bear else bool(px[last] < left.min()))
+        if new_ext and len(piv) >= 1:
+            pairs.append((int(piv[-1]), last, True))
+        for i1, i2, formation in pairs:
+            if not (min_gap <= i2 - i1 <= max_gap and n - 1 - i2 <= max_age):
+                continue
+            price_ok = bool(px[i2] > px[i1]) if bear else bool(px[i2] < px[i1])
+            cvd_ok = bool(cv[i2] < cv[i1]) if bear else bool(cv[i2] > cv[i1])
+            if price_ok and cvd_ok:
+                out.append((kind, close.index[i1], close.index[i2], px[i1], px[i2],
+                            float(cv[i1]), float(cv[i2]), n - 1 - i2, formation))
+    return out
+
+
 def _frame(data, t):
     """Extrait le DataFrame d'un ticker, quel que soit le format renvoyé par yfinance."""
     cols = data.columns
@@ -229,7 +271,8 @@ COLS = ["Ticker", "TF", "Type", "Date1", "Date2", "Prix1", "Prix2",
         "RSI1", "RSI2", "Age", "Croise50", "Bruit", "Formation"]
 
 
-def run_scan(tickers, tfs, ob=70, os_=30, batch=100, keep_crossed=False):
+def run_scan(tickers, tfs, ob=70, os_=30, batch=100, keep_crossed=False, cvd_out=None):
+    """cvd_out : liste vide à remplir avec les divergences CVD (None = pas de CVD)."""
     rows, frames = [], {}
     for tf in tfs:
         cfg = TF_CONFIG[tf]
@@ -251,12 +294,16 @@ def run_scan(tickers, tfs, ob=70, os_=30, batch=100, keep_crossed=False):
                                     ob, os_, cfg["max_age"]):
                         rows.append((t, tf) + r)
                         frames[(t, tf)] = df
+                    if cvd_out is not None:
+                        for r in detect_cvd(df, cfg["order"], cfg["min_gap"], cfg["max_gap"], cfg["max_age"]):
+                            cvd_out.append((t, tf) + r)
+                            frames[(t, tf)] = df
                 except Exception:
                     continue
     res = pd.DataFrame(rows, columns=COLS)
     if not keep_crossed:
         # on élimine les divergences dont le RSI a déjà recroisé 50 depuis le 2e pivot
-        res = res[~res["Croise50"]].reset_index(drop=True)
+        res = res[~res["Croise50"].astype(bool)].reset_index(drop=True)
     # même action, même sens, détectée en Daily ET en Weekly = signal fort
     res["Les2"] = False
     if not res.empty:
@@ -418,6 +465,64 @@ def make_charts(res, frames, ob, os_):
     return charts
 
 
+CVD_COLS = ["Ticker", "TF", "Type", "Date1", "Date2", "Prix1", "Prix2", "CVD1", "CVD2", "Age", "Formation"]
+
+
+def cvd_frame(rows):
+    """Transforme la liste de divergences CVD en tableau ; marque celles vues en Daily ET en Weekly."""
+    res = pd.DataFrame(rows, columns=CVD_COLS)
+    res["Les2"] = False
+    if not res.empty:
+        res["Les2"] = res.groupby(["Ticker", "Type"])["TF"].transform("nunique") > 1
+    return res
+
+
+def make_cvd_chart(df, r):
+    """Prix (haut) et CVD estimé (bas), avec la divergence tracée. PNG transparent en base64."""
+    weekly = r["TF"] == "Weekly"
+    d = df.dropna(subset=["Open", "High", "Low", "Close"])
+    close = d["Close"]
+    cvd = est_delta(d).cumsum()
+    i1 = close.index.get_loc(pd.Timestamp(r["Date1"]))
+    i2 = close.index.get_loc(pd.Timestamp(r["Date2"]))
+    a_ = max(0, i1 - (20 if weekly else 30))
+    b_ = min(len(close), i2 + (10 if weekly else 20))
+    c, cv = close.iloc[a_:b_], cvd.iloc[a_:b_]
+    d1, d2 = close.index[i1], close.index[i2]
+    col = "#c0392b" if r["Type"] == "BAISSIERE" else "#1e8449"
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6, 4.4), sharex=True,
+                                   gridspec_kw={"height_ratios": [3, 2], "hspace": 0.08})
+    ax1.set_title(f"{r['Ticker']} · {r['TF']} · prix et CVD estimé", fontsize=9, loc="left")
+    ax1.plot(c.index, c.values, lw=1.3, color="#333")
+    ax1.plot([d1, d2], [r["Prix1"], r["Prix2"]], color=col, lw=2.2, marker="o", ms=5)
+    ax1.set_ylabel("Prix", fontsize=8)
+    ax2.plot(cv.index, cv.values, lw=1.2, color="#2e9fb3")
+    ax2.plot([d1, d2], [r["CVD1"], r["CVD2"]], color=col, lw=2.2, marker="o", ms=5)
+    ax2.set_ylabel("CVD (est.)", fontsize=8)
+    ax2.ticklabel_format(axis="y", style="sci", scilimits=(-3, 6))
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m/%y" if weekly else "%d/%m"))
+    for ax in (ax1, ax2):
+        ax.tick_params(labelsize=7)
+        ax.grid(alpha=0.25)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=90, bbox_inches="tight", transparent=True)
+    plt.close(fig)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def make_cvd_charts(res_cvd, frames):
+    charts = {}
+    for _, r in res_cvd.iterrows():
+        try:
+            charts[(r["Ticker"], r["TF"], r["Type"], bool(r["Formation"]))] = make_cvd_chart(
+                frames[(r["Ticker"], r["TF"])], r)
+        except Exception as e:
+            print(f"  [!] graphique CVD {r['Ticker']} {r['TF']}: {e}", file=sys.stderr)
+    return charts
+
+
 # ----------------------------- Rapport HTML -----------------------------
 CSS = """
 :root{--bg:#f5f6f8;--fg:#1a1a1a;--muted:#666;--card:#fff;--border:#bbb;--info:#555;--tfbg:#eef1f5;
@@ -448,6 +553,9 @@ html[data-theme="dark"] .card img{filter:invert(1) hue-rotate(180deg)}
 .ok{color:var(--bull);font-weight:700;font-size:12px} .pend{color:var(--pend);font-size:12px}
 .none{padding:16px;color:var(--muted);background:var(--card);border-radius:10px}
 .form h2{color:var(--pend)}
+.tabs{display:flex;gap:18px;margin:14px 0 2px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.tabs button{border:0;border-bottom:3px solid transparent;background:none;color:var(--muted);font-size:15px;font-weight:700;padding:8px 2px;cursor:pointer}
+.tabs button.on{color:var(--fg);border-bottom-color:var(--fg)}
 .typ{border:1px solid currentColor;border-radius:6px;padding:1px 7px;font-size:12px;font-weight:700}
 .typ.b{color:var(--bear)} .typ.h{color:var(--bull)}
 .hint{font-size:12.5px;color:var(--muted);margin:-4px 0 10px}
@@ -470,6 +578,14 @@ function setF(f){
   });
 }
 document.querySelectorAll('.filters button').forEach(function(b){b.onclick=function(){setF(b.dataset.f);};});
+
+function setTab(t){
+  document.querySelectorAll('.tabs button').forEach(function(b){b.classList.toggle('on', b.dataset.t===t);});
+  document.querySelectorAll('.tabpane').forEach(function(p){p.style.display=(p.id==='tab-'+t)?'':'none';});
+  try{ history.replaceState(null,'','#'+t); }catch(e){}
+}
+document.querySelectorAll('.tabs button').forEach(function(b){b.onclick=function(){setTab(b.dataset.t);};});
+if(document.querySelector('.tabs')){ setTab(location.hash==='#cvd'?'cvd':'rsi'); }
 
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
@@ -518,9 +634,50 @@ def section(df, title, cls, charts, show_type=False, hint=""):
     return "".join(h)
 
 
-def build_html(res, n_tickers, a, charts):
-    conf_df = res[~res["Formation"]]
-    form_df = res[res["Formation"]]
+def _fmt_cvd(v):
+    a_ = abs(v)
+    return f"{v / 1e9:.2f} G" if a_ >= 1e9 else f"{v / 1e6:.2f} M" if a_ >= 1e6 else f"{v / 1e3:.0f} k" if a_ >= 1e3 else f"{v:.0f}"
+
+
+def section_cvd(df, title, cls, charts, show_type=False, hint=""):
+    df = df.assign(_w=(df["TF"] == "Weekly")).sort_values(
+        ["Les2", "_w", "Age"], ascending=[False, False, True])
+    h = [f'<div class="sec {cls}"><h2>{title} (<span class="n">{len(df)}</span>)</h2>',
+         f'<div class="none" style="display:{"" if df.empty else "none"}">'
+         "Aucune divergence pour ce filtre.</div>"]
+    if hint:
+        h.append(f'<div class="hint">{hint}</div>')
+    h.append('<div class="grid">')
+    for _, r in df.iterrows():
+        t = html.escape(r["Ticker"])
+        sym = tv_symbol(r["Ticker"]).replace(":", "%3A")
+        img = charts.get((r["Ticker"], r["TF"], r["Type"], bool(r["Formation"])), "")
+        typ = ""
+        if show_type:
+            typ = ('<span class="typ b">Baissière</span>' if r["Type"] == "BAISSIERE"
+                   else '<span class="typ h">Haussière</span>')
+        age_txt = "dernière bougie · à confirmer" if r["Formation"] else f'il y a {r["Age"]} barres'
+        both = '<span class="both">Daily + Weekly</span>' if r["Les2"] else ""
+        h.append(
+            f'<div class="card" data-tf="{r["TF"]}"><div class="top">'
+            f'<a href="https://www.tradingview.com/chart/?symbol={sym}" target="_blank">{t}</a>'
+            f'<div class="badges">{typ}{both}<span class="tf">{r["TF"]}</span></div></div>'
+            f'<div class="info">Prix {r["Prix1"]:.2f} → {r["Prix2"]:.2f} · '
+            f'CVD {_fmt_cvd(r["CVD1"])} → {_fmt_cvd(r["CVD2"])}<br>'
+            f'{pd.Timestamp(r["Date1"]):%d/%m/%Y} → {pd.Timestamp(r["Date2"]):%d/%m/%Y} · '
+            f'{age_txt}</div>'
+            + (f'<img alt="{t}" src="data:image/png;base64,{img}">' if img else "") + "</div>")
+    h.append("</div></div>")
+    return "".join(h)
+
+
+FORM_HINT = ("La dernière bougie serait le 2e pivot : la divergence n'est confirmée que si la bougie suivante "
+             "s'éloigne de l'extrême. Elle peut disparaître si le prix refait un nouveau sommet / creux.")
+
+
+def build_html(res, n_tickers, a, charts, res_cvd=None, charts_cvd=None):
+    conf_df = res[~res["Formation"].astype(bool)]
+    form_df = res[res["Formation"].astype(bool)]
     bear = conf_df[conf_df["Type"] == "BAISSIERE"]
     bull = conf_df[conf_df["Type"] == "HAUSSIERE"]
     tfs = " + ".join(a.tfs)
@@ -534,24 +691,51 @@ def build_html(res, n_tickers, a, charts):
         nav = ('<div class="nav"><a href="index.html"' + (' class="on"' if market == "us" else "")
                + '>S&amp;P 500 + Nasdaq</a><a href="tsx.html"' + (' class="on"' if market == "tsx" else "")
                + '>TSX</a></div>')
+
+    rsi_sub = (f'<div class="sub">RSI(14) · surachat ≥ {a.overbought:g} / survente ≤ {a.oversold:g}<br>'
+               "Sur chaque graphique, la ligne colorée relie les deux pivots sur le prix (haut) et sur le RSI (bas).<br>"
+               "Les divergences dont le RSI a déjà recroisé 50 depuis le 2e pivot sont éliminées.<br>"
+               f"Filtres : {gap_txt} bougies entre les deux pivots · bruit (RSI entre les pivots) ≥ {NOISE_BEAR_MIN} "
+               f"pour une baissière, ≤ {NOISE_BULL_MAX} pour une haussière.</div>")
+    rsi_pane = (f'<div class="tabpane" id="tab-rsi">{rsi_sub}'
+                + section(bear, "Divergences baissières (RSI en surachat)", "bear", charts)
+                + section(bull, "Divergences haussières (RSI en survente)", "bull", charts)
+                + section(form_df, "Divergences en formation (dernière bougie, à confirmer)", "form", charts, True, FORM_HINT)
+                + "</div>")
+
+    tabs_html, cvd_pane = "", ""
+    if res_cvd is not None:
+        charts_cvd = charts_cvd or {}
+        cconf, cform = (res_cvd[~res_cvd["Formation"].astype(bool)], res_cvd[res_cvd["Formation"].astype(bool)])
+        cvd_sub = ('<div class="sub">CVD = Cumulative Volume Delta <b>estimé</b> : pour chaque bougie, volume × position du '
+                   "corps dans la bougie, cumulé sur la période ; ce n'est pas le delta réel tick par tick.<br>"
+                   "Baissière : le prix fait un plus haut et le CVD un plus bas. Haussière : le prix fait un plus bas "
+                   "et le CVD un plus haut.<br>"
+                   f"Filtres : {gap_txt} bougies entre les deux pivots · 2e pivot récent · "
+                   "aucune condition sur le RSI.</div>")
+        cvd_pane = ('<div class="tabpane" id="tab-cvd" style="display:none">' + cvd_sub
+                    + section_cvd(cconf[cconf["Type"] == "BAISSIERE"],
+                                  "Divergences CVD baissières (prix plus haut, CVD plus bas)", "bear", charts_cvd)
+                    + section_cvd(cconf[cconf["Type"] == "HAUSSIERE"],
+                                  "Divergences CVD haussières (prix plus bas, CVD plus haut)", "bull", charts_cvd)
+                    + section_cvd(cform, "Divergences CVD en formation (dernière bougie, à confirmer)", "form",
+                                  charts_cvd, True, FORM_HINT)
+                    + "</div>")
+        tabs_html = ('<div class="tabs"><button data-t="rsi" class="on">Divergences RSI (%d)</button>'
+                     '<button data-t="cvd">Divergences CVD (%d)</button></div>' % (len(res), len(res_cvd)))
+
     return f"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Divergences RSI{suffix}</title>{THEME_HEAD}<style>{CSS}</style></head><body>
 <button id="theme" class="theme" title="Passer en mode sombre">🌙</button>
-{nav}<h1>Divergences RSI — surachat / survente{suffix}</h1>
-<div class="sub">Scan du {datetime.now():%d/%m/%Y %H:%M} · {n_tickers} actions ({label}) ·
-{tfs} · RSI(14) · surachat ≥ {a.overbought:g} / survente ≤ {a.oversold:g}<br>
-Sur chaque graphique, la ligne colorée relie les deux pivots sur le prix (haut) et sur le RSI (bas).
-Le badge « Daily + Weekly » signale la même divergence sur les deux timeframes.<br>
-Les divergences dont le RSI a déjà recroisé 50 depuis le 2e pivot sont éliminées.<br>
-Filtres : {gap_txt} bougies entre les deux pivots · bruit (RSI entre les pivots) ≥ {NOISE_BEAR_MIN} pour une baissière, ≤ {NOISE_BULL_MAX} pour une haussière.</div>
+{nav}<h1>Divergences — surachat / survente{suffix}</h1>
+<div class="sub">Scan du {datetime.now():%d/%m/%Y %H:%M} · {n_tickers} actions ({label}) · {tfs}<br>
+Le badge « Daily + Weekly » signale la même divergence sur les deux timeframes.</div>
+{tabs_html}
 <div class="filters"><button data-f="all" class="on">Daily + Weekly</button>
 <button data-f="Daily">Daily</button><button data-f="Weekly">Weekly</button></div>
-{section(bear, "Divergences baissières (RSI en surachat)", "bear", charts)}
-{section(bull, "Divergences haussières (RSI en survente)", "bull", charts)}
-{section(form_df, "Divergences en formation (dernière bougie, à confirmer)", "form", charts, True,
-         "La dernière bougie serait le 2e pivot : la divergence n'est confirmée que si la bougie suivante "
-         "s'éloigne de l'extrême. Elle peut disparaître si le prix refait un nouveau sommet / creux.")}
+{rsi_pane}
+{cvd_pane}
 <script>{JS}</script></body></html>"""
 
 
@@ -588,15 +772,19 @@ def main():
         sys.exit("Aucun ticker chargé (vérifie ta connexion Internet).")
     print(f"{len(tickers)} actions à scanner.")
 
+    cvd_rows = []
     res, frames = run_scan(tickers, a.tfs, a.overbought, a.oversold,
-                           a.batch, a.keep_crossed)
-    print(f"\n{len(res)} divergences. Création des graphiques...")
+                           a.batch, a.keep_crossed, cvd_rows)
+    res_cvd = cvd_frame(cvd_rows)
+    print(f"\n{len(res)} divergences RSI et {len(res_cvd)} divergences CVD. Création des graphiques...")
     charts = make_charts(res, frames, a.overbought, a.oversold)
+    charts_cvd = make_cvd_charts(res_cvd, frames)
 
     path = os.path.abspath(a.out)
     with open(path, "w", encoding="utf-8") as f:
-        f.write(build_html(res, len(tickers), a, charts))
+        f.write(build_html(res, len(tickers), a, charts, res_cvd, charts_cvd))
     res.to_csv(os.path.splitext(path)[0] + ".csv", index=False)
+    res_cvd.to_csv(os.path.splitext(path)[0] + "_cvd.csv", index=False)
     print(f"-> {path}")
     if not a.no_open:
         webbrowser.open("file://" + path)
